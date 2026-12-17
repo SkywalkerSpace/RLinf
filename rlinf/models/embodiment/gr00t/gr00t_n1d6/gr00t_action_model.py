@@ -164,6 +164,9 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
             log_prob = torch.where(mask, torch.zeros_like(log_prob), log_prob)
             return log_prob
 
+    def set_global_step(self, global_step: int) -> None:
+        self.global_step = global_step
+
     def sample_mean_var_val(
         self,
         vl_embs: torch.Tensor,
@@ -485,9 +488,9 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         else:
             value_embs = torch.cat((vl_embs_value, state_features_value), dim=1)
 
-        values_vlm = self.value_head(value_embs)[:, 0]
-
-        return values_vlm
+        if self.rl_config.get("detach_critic_input", False):
+            value_embs = value_embs.detach()
+        return self.value_head(value_embs)[:, 0]
 
 
 class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
@@ -628,6 +631,10 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
         logging.info(
             f" Forced FSDP _no_split_modules into config: {self.config.no_split_modules}"
         )
+
+    def set_global_step(self, global_step: int) -> None:
+        """Use the same annealing step for sampling and PPO logprob recomputation."""
+        self.action_head.set_global_step(global_step)
 
     def eval(self):
         self._modality_transform.eval()

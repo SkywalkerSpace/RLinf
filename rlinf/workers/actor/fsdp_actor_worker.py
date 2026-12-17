@@ -63,6 +63,8 @@ from rlinf.utils.metric_utils import (
     compute_loss_mask,
     compute_rollout_metrics,
     compute_split_num,
+    critic_explained_variance_stats,
+    explained_variance_from_stats,
 )
 from rlinf.utils.nested_dict_process import (
     put_tensor_device,
@@ -1261,6 +1263,21 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self.rollout_batch.update({"loss_mask_sum": kwargs["loss_mask_sum"]})
 
         rollout_metrics = compute_rollout_metrics(self.rollout_batch)
+        if (
+            self.cfg.algorithm.adv_type == "gae"
+            and kwargs["reward_type"] == "chunk_level"
+        ):
+            # Use the values collected before the PPO update. Pool the full rollout,
+            # not the singleton value target in each gradient-accumulation microbatch.
+            targets = self.rollout_batch["returns"]
+            values = kwargs["values"][:-1].reshape_as(targets)
+            mask = kwargs["loss_mask"]
+            if mask is not None:
+                mask = mask.any(dim=-1, keepdim=True).reshape_as(targets)
+            stats = critic_explained_variance_stats(targets, values, mask).to(self.device)
+            if torch.distributed.is_initialized():
+                torch.distributed.all_reduce(stats)
+            rollout_metrics["critic_explained_variance"] = explained_variance_from_stats(stats)
         return rollout_metrics
 
     def _build_sft_data_loader(self):
@@ -1406,12 +1423,16 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
                 self.torch_platform.empty_cache()
 
+                critic_only = self.optimizer_steps < self.critic_warmup_steps
+                warmup_lr = self.optimizer.param_groups[0]["lr"] if critic_only else None
                 grad_norm, lr_list = self.optimizer_step()
                 data = {
                     "actor/grad_norm": grad_norm,
-                    "actor/lr": lr_list[0],
+                    "actor/lr": 0.0 if critic_only else lr_list[0],
                 }
-                if len(lr_list) > 1:
+                if critic_only:
+                    data["critic/lr"] = warmup_lr
+                elif len(lr_list) > 1:
                     data["critic/lr"] = lr_list[1]
                 append_to_dict(metrics, data)
         # put LR scheduler step here
@@ -1496,6 +1517,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             "max_episode_steps": self.cfg.env.train.max_episode_steps,
             "task_type": self.cfg.runner.task_type,
             "critic_warmup": self.optimizer_steps < self.critic_warmup_steps,
+            "proximal_kl_beta": self.cfg.algorithm.get("proximal_kl_beta", 0.0),
         }
 
         if SupportedModel(self.cfg.actor.model.model_type) in [

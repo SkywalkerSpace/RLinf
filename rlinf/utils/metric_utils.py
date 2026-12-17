@@ -25,6 +25,39 @@ def compute_split_num(num, split_num):
     return math.lcm(num, split_num) // split_num
 
 
+def critic_explained_variance_stats(
+    targets: torch.Tensor, predictions: torch.Tensor, mask: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Return additive moments for explained variance across rollout shards."""
+    targets = targets.detach().to(torch.float64)
+    residual = targets - predictions.detach().to(torch.float64)
+    if mask is not None:
+        targets = targets[mask]
+        residual = residual[mask]
+    return torch.stack(
+        (
+            targets.new_tensor(targets.numel()),
+            targets.sum(),
+            targets.square().sum(),
+            residual.sum(),
+            residual.square().sum(),
+        )
+    )
+
+
+def explained_variance_from_stats(stats: torch.Tensor) -> float:
+    """Compute 1 - Var(target - prediction) / Var(target) from pooled moments."""
+    moments = stats.tolist()
+    count, target_sum, target_sq, error_sum, error_sq = moments
+    if count < 2 or not all(map(math.isfinite, moments)):
+        return float("nan")
+    target_ss = target_sq - target_sum**2 / count
+    if target_ss <= 0:
+        return float("nan")
+    error_ss = max(0.0, error_sq - error_sum**2 / count)
+    return 1.0 - error_ss / target_ss
+
+
 def _normalize_metric_shard(shard: object) -> torch.Tensor:
     """One rank's metric -> 1D float tensor on CPU."""
     if shard is None:

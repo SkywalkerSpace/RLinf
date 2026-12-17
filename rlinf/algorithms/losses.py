@@ -179,6 +179,7 @@ def compute_ppo_actor_loss(
     clip_log_ratio_min: Optional[float] = None,
     clip_log_ratio_max: Optional[float] = None,
     fast_path_zero_loss_mask: Optional[bool] = False,
+    proximal_kl_beta: float = 0.0,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -306,6 +307,12 @@ def compute_ppo_actor_loss(
         "actor/approx_kl": approx_kl.detach(),
         "actor/clip_fraction": clip_fraction.detach(),
     }
+    if proximal_kl_beta > 0 and not critic_warmup:
+        # Second-order approximation near log_ratio=0; unlike exp(log_ratio),
+        # a single high-dimensional action outlier cannot dominate exponentially.
+        proximal_kl = loss_agg_func(0.5 * log_ratio.square(), loss_mask, loss_mask_ratio)
+        policy_loss = policy_loss + proximal_kl_beta * proximal_kl
+        metrics_data["actor/proximal_kl_quadratic"] = proximal_kl.detach()
     return policy_loss, metrics_data
 
 
@@ -357,8 +364,12 @@ def compute_ppo_critic_loss(
     value_loss = torch.max(value_loss_original, value_loss_clipped)
     value_loss = loss_agg_func(value_loss, loss_mask, loss_mask_ratio)
 
-    value_clip_indicator = (value_pred_clipped - prev_values).abs() > value_clip
-    value_clip_ratio = value_clip_indicator.float().mean()
+    value_clip_indicator = ((values - prev_values).abs() > value_clip).float()
+    value_clip_ratio = (
+        masked_mean(value_clip_indicator, loss_mask)
+        if loss_mask is not None
+        else value_clip_indicator.mean()
+    )
 
     # explained variance
     if loss_mask is not None:
