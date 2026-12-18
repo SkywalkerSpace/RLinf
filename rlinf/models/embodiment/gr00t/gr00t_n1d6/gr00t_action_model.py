@@ -1174,6 +1174,10 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
                         if len(val) > 0 and torch.is_tensor(val[0])
                         else torch.tensor(val)
                     )
+                if self.action_head.rl_config.get("compact_ppo_forward_inputs", False):
+                    # PPO default_forward reconstructs these aliases from eagle_*.
+                    # Do not separately transport and stack duplicate vision tensors.
+                    result["forward_inputs"].pop(key, None)
         return actions, result
 
     def _get_unnormalized_action(

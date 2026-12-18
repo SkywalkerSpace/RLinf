@@ -26,7 +26,9 @@ from torch.multiprocessing.reductions import reduce_tensor
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
+    critic_warmup_round_end,
     kl_penalty,
+    ppo_approx_kl_totals,
     pre_update_logprob_metrics,
     preprocess_loss_inputs,
 )
@@ -1068,6 +1070,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         Initialize the actor worker. build the model and use corresponding training backend,
         if needed, offload model parameters and optimizer states to CPU.
         """
+        if self._rank == 0:
+            enabled = self.cfg.algorithm.get("pre_update_logprob_diagnostics", False)
+            self.log_info(f"Actor config: algorithm.pre_update_logprob_diagnostics={enabled}")
         self.setup_model_and_optimizer()
 
         if self.enable_offload:
@@ -1279,8 +1284,13 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             stats = critic_explained_variance_stats(targets, values, mask).to(self.device)
             if torch.distributed.is_initialized():
                 torch.distributed.all_reduce(stats)
-            rollout_metrics["critic_explained_variance"] = explained_variance_from_stats(stats)
+            self._rollout_critic_ev = explained_variance_from_stats(stats)
+            rollout_metrics["critic_explained_variance"] = self._rollout_critic_ev
         return rollout_metrics
+
+    def is_critic_warmup_active(self) -> bool:
+        """Report whether the optimizer still only contains the critic parameters."""
+        return self.critic_warmup_steps > 0
 
     def _build_sft_data_loader(self):
         if SupportedModel(self.cfg.actor.model.model_type) in [SupportedModel.OPENPI]:
@@ -1393,10 +1403,19 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if self.cfg.algorithm.loss_type in ("actor_critic", "decoupled_actor_critic"):
             critic_ev_stats = torch.zeros(5, dtype=torch.float64, device=self.device)
         update_epoch = self.cfg.algorithm.get("update_epoch", 1)
-        pre_update_samples = None
-        if self.cfg.algorithm.get("pre_update_logprob_diagnostics", False):
-            pre_update_samples = []
-        pre_update_metrics = {}
+        planned_updates = rollout_size // batch_size_per_rank * update_epoch
+        min_ev = self.cfg.actor.optim.get("critic_warmup_min_explained_variance")
+        if self.is_critic_warmup_active() and min_ev is not None:
+            rollout_ev = getattr(self, "_rollout_critic_ev", float("nan"))
+            minimum = self.cfg.actor.optim.critic_warmup_steps
+            self.critic_warmup_steps = critic_warmup_round_end(
+                minimum, self.optimizer_steps + planned_updates, rollout_ev, min_ev
+            )
+        target_kl = self.cfg.algorithm.get("ppo_target_kl", 0.0)
+        kl_stopped = False
+        optimizer_batches = 0
+        diagnose_logprobs = self.cfg.algorithm.get("pre_update_logprob_diagnostics", False)
+        diagnostic_batches = []
         for _ in range(update_epoch):
             rollout_dataloader_iter = split_dict_to_chunk(
                 self.rollout_batch,
@@ -1419,6 +1438,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     train_global_batch_size // self.cfg.actor.micro_batch_size,
                 )
 
+                critic_only = self.optimizer_steps < self.critic_warmup_steps
+                check_kl = target_kl > 0 and not critic_only
+                pre_update_samples = [] if diagnose_logprobs or check_kl else None
                 self.optimizer.zero_grad()
                 for idx, batch in enumerate(train_micro_batch):
                     self.train_micro_batch(
@@ -1433,26 +1455,26 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     del batch
 
                 if pre_update_samples is not None:
-                    samples = torch.cat(pre_update_samples)
-                    if self._world_size > 1:
-                        gathered = [
-                            torch.empty_like(samples) for _ in range(self._world_size)
-                        ]
-                        torch.distributed.all_gather(gathered, samples)
-                        samples = torch.cat(gathered)
-                    pre_update_metrics = pre_update_logprob_metrics(
-                        samples[:, 0],
-                        samples[:, 1],
-                        self.cfg.algorithm.clip_ratio_low,
-                        self.cfg.algorithm.clip_ratio_high,
-                    )
-                    pre_update_samples = None
+                    batch_samples = torch.cat(pre_update_samples)
+                    if diagnose_logprobs:
+                        diagnostic_batches.append(batch_samples)
+                    if check_kl:
+                        approx_kl, nonfinite = self._global_batch_approx_kl(batch_samples)
+                        if nonfinite or approx_kl > 1.5 * target_kl:
+                            kl_stopped = True
+                            if self._rank == 0:
+                                self.log_warning(
+                                    f"Stopping PPO round before batch {optimizer_batches + 1}: "
+                                    f"approx_kl={approx_kl:.6g}, limit={1.5 * target_kl:.6g}, "
+                                    f"nonfinite={nonfinite}"
+                                )
+                            break
 
                 self.torch_platform.empty_cache()
 
-                critic_only = self.optimizer_steps < self.critic_warmup_steps
                 warmup_lr = self.optimizer.param_groups[0]["lr"] if critic_only else None
                 grad_norm, lr_list = self.optimizer_step()
+                optimizer_batches += 1
                 data = {
                     "actor/grad_norm": grad_norm,
                     "actor/lr": 0.0 if critic_only else lr_list[0],
@@ -1462,22 +1484,90 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 elif len(lr_list) > 1:
                     data["critic/lr"] = lr_list[1]
                 append_to_dict(metrics, data)
-        # put LR scheduler step here
-        self.lr_scheduler.step()
+            if kl_stopped:
+                break
+        if optimizer_batches:
+            self.lr_scheduler.step()
         self.optimizer.zero_grad()
+        # Do not retain the previous rollout's vision tensors into the next collection.
+        self.rollout_batch.clear()
         clear_memory()
         mean_metric_dict = {key: np.mean(value) for key, value in metrics.items()}
         mean_metric_dict = all_reduce_dict(
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
+        mean_metric_dict["actor/optimizer_batches"] = optimizer_batches
+        if target_kl > 0:
+            mean_metric_dict["actor/kl_early_stop"] = int(kl_stopped)
+        if min_ev is not None:
+            mean_metric_dict["critic/warmup_active"] = int(self.is_critic_warmup_active())
 
         if critic_ev_stats is not None:
             torch.distributed.all_reduce(critic_ev_stats)
             mean_metric_dict["critic/explained_variance"] = explained_variance_from_stats(
                 critic_ev_stats
             )
-        mean_metric_dict.update(pre_update_metrics)
+        if diagnostic_batches:
+            mean_metric_dict.update(self._summarize_logprob_batches(diagnostic_batches))
         return mean_metric_dict
+
+    def _global_batch_approx_kl(self, samples: torch.Tensor) -> tuple[float, int]:
+        totals = ppo_approx_kl_totals(
+            samples[:, 0],
+            samples[:, 1],
+            self.cfg.algorithm.get("clip_log_ratio_min"),
+            self.cfg.algorithm.get("clip_log_ratio_max"),
+        )
+        if self._world_size > 1:
+            torch.distributed.all_reduce(totals)
+        numerator, count, nonfinite = totals.tolist()
+        return numerator / max(count, 1), int(nonfinite)
+
+    def _summarize_logprob_batches(
+        self, batches: list[torch.Tensor]
+    ) -> dict[str, float]:
+        # Keep optimizer order within each rank so the first and last windows
+        # are sliced across every rank, not just the first/last gathered rank.
+        local = torch.cat(batches)
+        gathered = [local]
+        if self._world_size > 1:
+            gathered = [torch.empty_like(local) for _ in range(self._world_size)]
+            torch.distributed.all_gather(gathered, local)
+        samples = torch.stack(gathered)
+        windows = {
+            "pre_update": samples[:, : batches[0].size(0)],
+            "last_batch": samples[:, -batches[-1].size(0) :],
+            "round": samples,
+        }
+        metrics = {}
+        summaries = []
+        for prefix, window in windows.items():
+            summary = pre_update_logprob_metrics(
+                window[..., 0],
+                window[..., 1],
+                self.cfg.algorithm.clip_ratio_low,
+                self.cfg.algorithm.clip_ratio_high,
+                prefix=prefix,
+            )
+            metrics.update(summary)
+            if self._rank == 0:
+                key = f"actor/{prefix}_"
+                summaries.append(
+                    f"{prefix}: log_ratio min/max/std="
+                    f"{summary[key + 'log_ratio_min']:.6g}/"
+                    f"{summary[key + 'log_ratio_max']:.6g}/"
+                    f"{summary[key + 'log_ratio_std']:.6g}, "
+                    f"nonzero/valid={summary[key + 'nonzero_count']}/"
+                    f"{summary[key + 'valid_count']}, "
+                    f"nonfinite={summary[key + 'nonfinite_count']}, "
+                    f"outside_clip={summary[key + 'ratio_outside_clip_fraction']:.4g}"
+                )
+        if self._rank == 0:
+            self.log_info(
+                f"PPO log-prob diagnostics ({len(batches)} optimizer batches): "
+                + "; ".join(summaries)
+            )
+        return metrics
 
     def train_micro_batch(
         self,

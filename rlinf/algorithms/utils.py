@@ -372,31 +372,71 @@ def preprocess_loss_inputs(
 
 
 @torch.no_grad()
+def ppo_approx_kl_totals(
+    log_ratio: torch.Tensor,
+    loss_mask: torch.Tensor,
+    clip_log_ratio_min: float | None,
+    clip_log_ratio_max: float | None,
+) -> torch.Tensor:
+    """Return additive KL numerator, valid count and nonfinite count across ranks."""
+    mask = loss_mask.bool()
+    finite = torch.isfinite(log_ratio)
+    safe = log_ratio.float().masked_fill(~finite, 0)
+    if clip_log_ratio_min is not None or clip_log_ratio_max is not None:
+        safe = safe.clamp(min=clip_log_ratio_min, max=clip_log_ratio_max)
+    return torch.stack(
+        (-safe.masked_fill(~(mask & finite), 0).sum(), mask.sum(), (mask & ~finite).sum())
+    )
+
+
+def critic_warmup_round_end(
+    min_steps: int, round_end_step: int, rollout_ev: float, min_ev: float
+) -> int:
+    """Keep the critic-only optimizer for another round if rollout EV is not ready."""
+    ready = math.isfinite(rollout_ev) and rollout_ev >= min_ev
+    return max(min_steps, round_end_step + int(not ready))
+
+
+@torch.no_grad()
 def pre_update_logprob_metrics(
     log_ratio: torch.Tensor,
     loss_mask: torch.Tensor,
     clip_ratio_low: float,
     clip_ratio_high: float,
+    *,
+    prefix: str = "pre_update",
 ) -> dict[str, float]:
-    """Summarize unclamped PPO log-ratios for the first optimizer batch."""
+    """Summarize valid, unclamped PPO log-ratios for a diagnostic window."""
     valid = log_ratio[loss_mask.bool()]
-    finite = valid[torch.isfinite(valid)]
+    finite = valid[torch.isfinite(valid)].float()
     abs_delta = finite.abs()
     outside_clip = (finite < math.log1p(-clip_ratio_low)) | (
         finite > math.log1p(clip_ratio_high)
     )
+    log_min = log_max = log_std = abs_p50 = abs_p95 = outside_fraction = float("nan")
     if finite.numel():
-        abs_delta_p50, abs_delta_p95 = torch.quantile(
+        abs_p50, abs_p95 = torch.quantile(
             abs_delta, abs_delta.new_tensor([0.5, 0.95])
         ).tolist()
-    else:
-        abs_delta_p50 = abs_delta_p95 = float("nan")
+        log_min, log_max, log_std, outside_fraction = torch.stack(
+            (
+                finite.min(),
+                finite.max(),
+                finite.std(unbiased=False),
+                outside_clip.float().mean(),
+            )
+        ).tolist()
+    key = f"actor/{prefix}_"
     return {
-        "actor/pre_update_valid_count": valid.numel(),
-        "actor/pre_update_nonfinite_count": valid.numel() - finite.numel(),
-        "actor/pre_update_abs_log_ratio_p50": abs_delta_p50,
-        "actor/pre_update_abs_log_ratio_p95": abs_delta_p95,
-        "actor/pre_update_ratio_outside_clip_fraction": outside_clip.float().mean().item(),
+        f"{key}valid_count": valid.numel(),
+        f"{key}nonfinite_count": valid.numel() - finite.numel(),
+        f"{key}nonzero_count": finite.count_nonzero().item(),
+        f"{key}log_ratio_min": log_min,
+        f"{key}log_ratio_max": log_max,
+        f"{key}log_ratio_std": log_std,
+        f"{key}abs_log_ratio_p50": abs_p50,
+        f"{key}abs_log_ratio_p95": abs_p95,
+        f"{key}ratio_outside_clip_fraction": outside_fraction,
     }
 
 
