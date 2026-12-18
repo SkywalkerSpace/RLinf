@@ -52,7 +52,8 @@ def explained_variance_from_stats(stats: torch.Tensor) -> float:
     if count < 2 or not all(map(math.isfinite, moments)):
         return float("nan")
     target_ss = target_sq - target_sum**2 / count
-    if target_ss <= 0:
+    # Constant nonzero targets can leave a small positive remainder after reduction.
+    if target_ss <= 8 * math.ulp(target_sq):
         return float("nan")
     error_ss = max(0.0, error_sq - error_sum**2 / count)
     return 1.0 - error_ss / target_ss

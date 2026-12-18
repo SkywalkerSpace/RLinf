@@ -1387,6 +1387,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             f"{rollout_size} is not divisible by {batch_size_per_rank}"
         )
         metrics = {}
+        critic_ev_stats = None
+        if self.cfg.algorithm.loss_type in ("actor_critic", "decoupled_actor_critic"):
+            critic_ev_stats = torch.zeros(5, dtype=torch.float64, device=self.device)
         update_epoch = self.cfg.algorithm.get("update_epoch", 1)
         for _ in range(update_epoch):
             rollout_dataloader_iter = split_dict_to_chunk(
@@ -1416,6 +1419,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                         micro_batch=batch,
                         metrics=metrics,
                         is_last=(idx + 1) == self.gradient_accumulation,
+                        critic_ev_stats=critic_ev_stats,
                     )
                     # avoid gpu memory leak
                     train_micro_batch[idx] = None
@@ -1444,6 +1448,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             mean_metric_dict, op=torch.distributed.ReduceOp.AVG
         )
 
+        if critic_ev_stats is not None:
+            torch.distributed.all_reduce(critic_ev_stats)
+            mean_metric_dict["critic/explained_variance"] = explained_variance_from_stats(
+                critic_ev_stats
+            )
         return mean_metric_dict
 
     def train_micro_batch(
@@ -1452,6 +1461,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         metrics: dict[str, list[float]],
         *,
         is_last: bool,
+        critic_ev_stats: Optional[torch.Tensor] = None,
     ) -> None:
         micro_batch = put_tensor_device(micro_batch, self.device)
         backward_ctx = self.before_micro_batch(self.model, is_last_micro_batch=is_last)
@@ -1517,6 +1527,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             "max_episode_steps": self.cfg.env.train.max_episode_steps,
             "task_type": self.cfg.runner.task_type,
             "critic_warmup": self.optimizer_steps < self.critic_warmup_steps,
+            "critic_ev_stats": critic_ev_stats,
             "proximal_kl_beta": self.cfg.algorithm.get("proximal_kl_beta", 0.0),
         }
 

@@ -18,6 +18,7 @@ import torch
 
 from rlinf.algorithms.registry import register_policy_loss
 from rlinf.algorithms.utils import huber_loss
+from rlinf.utils.metric_utils import critic_explained_variance_stats
 from rlinf.utils.utils import masked_mean, masked_mean_ratio
 
 
@@ -325,6 +326,7 @@ def compute_ppo_critic_loss(
     loss_mask: Optional[torch.Tensor] = None,
     max_episode_steps: Optional[int] = None,
     loss_mask_sum: Optional[torch.Tensor] = None,
+    critic_ev_stats: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> tuple[torch.Tensor, dict]:
     """
@@ -371,30 +373,23 @@ def compute_ppo_critic_loss(
         else value_clip_indicator.mean()
     )
 
-    # explained variance
-    if loss_mask is not None:
-        masked_returns = returns[loss_mask]
-        masked_values = values[loss_mask]
-    else:
-        masked_returns = returns
-        masked_values = values
-
-    var_returns = torch.var(masked_returns)
-    if torch.isnan(var_returns) or var_returns == 0:
-        explained_variance = torch.tensor(float("nan"), device=returns.device)
-    else:
-        var_diff = torch.var(masked_returns - masked_values)
-        if torch.isnan(var_diff):
-            explained_variance = torch.tensor(float("nan"), device=returns.device)
-        else:
-            explained_variance = 1 - var_diff / var_returns
-
-    # Compile metrics for logging
     metrics_data = {
         "critic/value_loss": value_loss.detach(),
         "critic/value_clip_ratio": value_clip_ratio.detach(),
-        "critic/explained_variance": explained_variance.detach(),
     }
+    if critic_ev_stats is not None:
+        critic_ev_stats.add_(critic_explained_variance_stats(returns, values, loss_mask))
+    else:
+        # Legacy per-batch metric for callers without a round-level accumulator.
+        masked_returns = returns if loss_mask is None else returns[loss_mask]
+        masked_values = values if loss_mask is None else values[loss_mask]
+        var_returns = torch.var(masked_returns)
+        if torch.isnan(var_returns) or var_returns == 0:
+            explained_variance = torch.tensor(float("nan"), device=returns.device)
+        else:
+            var_diff = torch.var(masked_returns - masked_values)
+            explained_variance = 1 - var_diff / var_returns
+        metrics_data["critic/explained_variance"] = explained_variance.detach()
     return value_loss, metrics_data
 
 
