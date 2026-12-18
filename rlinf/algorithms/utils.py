@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import math
 from typing import Optional
 
 import torch
@@ -368,6 +369,35 @@ def preprocess_loss_inputs(
     )
 
     return kwargs
+
+
+@torch.no_grad()
+def pre_update_logprob_metrics(
+    log_ratio: torch.Tensor,
+    loss_mask: torch.Tensor,
+    clip_ratio_low: float,
+    clip_ratio_high: float,
+) -> dict[str, float]:
+    """Summarize unclamped PPO log-ratios for the first optimizer batch."""
+    valid = log_ratio[loss_mask.bool()]
+    finite = valid[torch.isfinite(valid)]
+    abs_delta = finite.abs()
+    outside_clip = (finite < math.log1p(-clip_ratio_low)) | (
+        finite > math.log1p(clip_ratio_high)
+    )
+    if finite.numel():
+        abs_delta_p50, abs_delta_p95 = torch.quantile(
+            abs_delta, abs_delta.new_tensor([0.5, 0.95])
+        ).tolist()
+    else:
+        abs_delta_p50 = abs_delta_p95 = float("nan")
+    return {
+        "actor/pre_update_valid_count": valid.numel(),
+        "actor/pre_update_nonfinite_count": valid.numel() - finite.numel(),
+        "actor/pre_update_abs_log_ratio_p50": abs_delta_p50,
+        "actor/pre_update_abs_log_ratio_p95": abs_delta_p95,
+        "actor/pre_update_ratio_outside_clip_fraction": outside_clip.float().mean().item(),
+    }
 
 
 def postprocess_loss_metric(metrics_data: dict) -> dict:

@@ -27,6 +27,8 @@ import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
 from rlinf.algorithms.utils import (
     kl_penalty,
+    pre_update_logprob_metrics,
+    preprocess_loss_inputs,
 )
 from rlinf.config import SupportedModel, torch_dtype_from_precision
 from rlinf.data.embodied_io_struct import Trajectory, convert_trajectories_to_batch
@@ -1391,6 +1393,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         if self.cfg.algorithm.loss_type in ("actor_critic", "decoupled_actor_critic"):
             critic_ev_stats = torch.zeros(5, dtype=torch.float64, device=self.device)
         update_epoch = self.cfg.algorithm.get("update_epoch", 1)
+        pre_update_samples = None
+        if self.cfg.algorithm.get("pre_update_logprob_diagnostics", False):
+            pre_update_samples = []
+        pre_update_metrics = {}
         for _ in range(update_epoch):
             rollout_dataloader_iter = split_dict_to_chunk(
                 self.rollout_batch,
@@ -1420,10 +1426,27 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                         metrics=metrics,
                         is_last=(idx + 1) == self.gradient_accumulation,
                         critic_ev_stats=critic_ev_stats,
+                        pre_update_samples=pre_update_samples,
                     )
                     # avoid gpu memory leak
                     train_micro_batch[idx] = None
                     del batch
+
+                if pre_update_samples is not None:
+                    samples = torch.cat(pre_update_samples)
+                    if self._world_size > 1:
+                        gathered = [
+                            torch.empty_like(samples) for _ in range(self._world_size)
+                        ]
+                        torch.distributed.all_gather(gathered, samples)
+                        samples = torch.cat(gathered)
+                    pre_update_metrics = pre_update_logprob_metrics(
+                        samples[:, 0],
+                        samples[:, 1],
+                        self.cfg.algorithm.clip_ratio_low,
+                        self.cfg.algorithm.clip_ratio_high,
+                    )
+                    pre_update_samples = None
 
                 self.torch_platform.empty_cache()
 
@@ -1453,6 +1476,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             mean_metric_dict["critic/explained_variance"] = explained_variance_from_stats(
                 critic_ev_stats
             )
+        mean_metric_dict.update(pre_update_metrics)
         return mean_metric_dict
 
     def train_micro_batch(
@@ -1462,6 +1486,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         *,
         is_last: bool,
         critic_ev_stats: Optional[torch.Tensor] = None,
+        pre_update_samples: list[torch.Tensor] | None = None,
     ) -> None:
         micro_batch = put_tensor_device(micro_batch, self.device)
         backward_ctx = self.before_micro_batch(self.model, is_last_micro_batch=is_last)
@@ -1543,6 +1568,18 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             if self.cfg.algorithm.get("clip_log_ratio_max") is not None:
                 loss_kwargs["clip_log_ratio_max"] = (
                     self.cfg.algorithm.clip_log_ratio_max
+                )
+
+        if pre_update_samples is not None:
+            with torch.no_grad():
+                # Match the PPO loss's chunk aggregation and mask, before ratio clipping.
+                ppo_inputs = preprocess_loss_inputs(**loss_kwargs)
+                log_ratio = ppo_inputs["logprobs"] - ppo_inputs["old_logprobs"]
+                mask = ppo_inputs["loss_mask"]
+                if mask is None:
+                    mask = torch.ones_like(log_ratio, dtype=torch.bool)
+                pre_update_samples.append(
+                    torch.stack((log_ratio.flatten(), mask.flatten()), dim=-1)
                 )
 
         loss, metrics_data = policy_loss(**loss_kwargs)
