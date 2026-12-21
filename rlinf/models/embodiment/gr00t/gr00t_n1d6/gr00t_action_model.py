@@ -337,6 +337,14 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
 
         chains = [x_t]
         log_probs = []
+        transition = None
+        diagnose_transition = mode == "train" and self.rl_config.get(
+            "ppo_transition_diagnostics", False
+        )
+        if diagnose_transition and self.rl_config.get("joint_logprob"):
+            raise ValueError(
+                "GR00T N1.6 transition diagnostics require joint_logprob=false"
+            )
 
         if self.rl_config.get("joint_logprob"):
             initial_log_prob = self.get_logprob_norm(
@@ -357,13 +365,14 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         denoise_inds = denoise_inds[None].repeat(batch_size, 1)
 
         for idx in range(num_steps):
+            stochastic_step = idx == denoise_inds[0][idx]
             x_t_mean, x_t_std = self.sample_mean_var_val(
                 vl_embs=vl_embs,
                 idx=idx,
                 x_t=x_t,
                 embodiment_id=embodiment_id,
                 state_features=state_features,
-                mode="train" if idx == denoise_inds[0][idx] else "eval",
+                mode="train" if stochastic_step else "eval",
                 denoise_steps=num_steps,
                 compute_values=compute_values,
                 backbone_output=backbone_output,
@@ -375,6 +384,14 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
             )
             x_t = x_t_mean + noise * x_t_std
             log_prob = self.get_logprob_norm(x_t, x_t_mean, x_t_std)
+            if diagnose_transition and stochastic_step:
+                action_slice = (
+                    slice(None), slice(self.action_chunk), slice(self.action_dim)
+                )
+                # Transport the FP32 bit pattern unchanged through FSDP.
+                transition = torch.stack(
+                    (x_t_mean[action_slice], x_t_std[action_slice]), dim=1
+                ).view(torch.int32)
 
             chains.append(x_t)
             log_probs.append(log_prob)
@@ -398,6 +415,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
             "prev_logprobs": log_probs,
             "prev_values": values,
             "denoise_inds": denoise_inds,
+            **({"rollout_transition": transition} if transition is not None else {}),
         }
 
     def forward(
@@ -407,6 +425,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         chains,
         denoise_inds,
         compute_values=True,
+        rollout_transition: Optional[torch.Tensor] = None,
     ):
         if chains.dtype == torch.int32:
             # PPO actor passes the FP32 bit pattern through FSDP as an integer tensor.
@@ -469,7 +488,23 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
                 (batch_size, 1), device=chains_log_probs.device, dtype=vl_embs.dtype
             )
 
-        return chains_log_probs, chains_values
+        if rollout_transition is None:
+            return chains_log_probs, chains_values
+
+        # The diagnostic is only enabled for single-transition PPO.
+        with torch.no_grad():
+            old_mu, old_sigma = (
+                rollout_transition.contiguous().view(torch.float32).unbind(1)
+            )
+            steps, dims = old_mu.shape[-2:]
+            diagnostic = {
+                "mu": x_t_mean[:, :steps, :dims] - old_mu,
+                "sigma": x_t_std[:, :steps, :dims] - old_sigma,
+                "rescored_old_logprob": self.get_logprob_norm(
+                    chains_next[:, :steps, :dims], old_mu, old_sigma
+                ),
+            }
+        return chains_log_probs, chains_values, diagnostic
 
     def sample_noise(self, shape, device, dtype=torch.bfloat16):
         return torch.normal(mean=0.0, std=1.0, size=shape, dtype=dtype, device=device)
@@ -702,13 +737,15 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
 
         chains = forward_inputs["chains"]
         denoise_inds = forward_inputs["denoise_inds"]
-        log_probs, value_t = self.action_head(
+        outputs = self.action_head(
             backbone_output=backbone_outputs,
             action_input=action_inputs,
             chains=chains,
             denoise_inds=denoise_inds,
             compute_values=compute_values,
+            rollout_transition=forward_inputs.get("rollout_transition"),
         )
+        log_probs, value_t = outputs[:2]
 
         log_probs = log_probs[
             :,
@@ -736,12 +773,27 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
         log_probs = log_probs[..., : self.action_dim]
         prev_logprobs = prev_logprobs[..., : self.action_dim]
 
-        return {
+        result = {
             "logprobs": log_probs.float(),
             "prev_logprobs": prev_logprobs.float(),
             "values": value_t,
             "entropy": None,
         }
+        if len(outputs) == 3:
+            diagnostic = outputs[2]
+            steps, dims = log_probs.shape[-2:]
+            with torch.no_grad():
+                result["transition_deltas"] = torch.stack(
+                    (
+                        diagnostic["mu"][:, :steps, :dims],
+                        diagnostic["sigma"][:, :steps, :dims],
+                        result["logprobs"] - result["prev_logprobs"],
+                        diagnostic["rescored_old_logprob"][:, :steps, :dims]
+                        - result["prev_logprobs"],
+                    ),
+                    dim=1,
+                )
+        return result
 
     @torch.no_grad()
     def predict_action_batch(
@@ -1110,6 +1162,8 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
             "denoise_inds": rlinf_outputs["denoise_inds"],
             **normalized_input,
         }
+        if "rollout_transition" in rlinf_outputs:
+            forward_inputs["rollout_transition"] = rlinf_outputs["rollout_transition"]
         bsize = normalized_input["state"].shape[0]
         device = normalized_input["state"].device
 

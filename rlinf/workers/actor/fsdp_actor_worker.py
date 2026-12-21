@@ -1416,6 +1416,17 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         optimizer_batches = 0
         diagnose_logprobs = self.cfg.algorithm.get("pre_update_logprob_diagnostics", False)
         diagnostic_batches = []
+        diagnose_transition = (
+            SupportedModel(self.cfg.actor.model.model_type) == SupportedModel.GR00T_N1D6
+            and self.cfg.actor.model.rl_head_config.get(
+                "ppo_transition_diagnostics", False
+            )
+        )
+        if diagnose_transition and self.cfg.algorithm.logprob_type != "chunk_level":
+            raise ValueError(
+                "GR00T transition diagnostics require chunk_level logprobs"
+            )
+        transition_metrics = {}
         for _ in range(update_epoch):
             rollout_dataloader_iter = split_dict_to_chunk(
                 self.rollout_batch,
@@ -1441,6 +1452,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 critic_only = self.optimizer_steps < self.critic_warmup_steps
                 check_kl = target_kl > 0 and not critic_only
                 pre_update_samples = [] if diagnose_logprobs or check_kl else None
+                transition_samples = (
+                    [] if diagnose_transition and optimizer_batches == 0 else None
+                )
                 self.optimizer.zero_grad()
                 for idx, batch in enumerate(train_micro_batch):
                     self.train_micro_batch(
@@ -1449,11 +1463,15 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                         is_last=(idx + 1) == self.gradient_accumulation,
                         critic_ev_stats=critic_ev_stats,
                         pre_update_samples=pre_update_samples,
+                        transition_samples=transition_samples,
                     )
                     # avoid gpu memory leak
                     train_micro_batch[idx] = None
                     del batch
 
+                if transition_samples:
+                    transition_metrics = self._summarize_transition_samples(transition_samples)
+                    transition_samples.clear()
                 if pre_update_samples is not None:
                     batch_samples = torch.cat(pre_update_samples)
                     if diagnose_logprobs:
@@ -1509,7 +1527,40 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
         if diagnostic_batches:
             mean_metric_dict.update(self._summarize_logprob_batches(diagnostic_batches))
+        mean_metric_dict.update(transition_metrics)
         return mean_metric_dict
+
+    def _summarize_transition_samples(
+        self, samples: list[tuple[torch.Tensor, torch.Tensor]]
+    ) -> dict[str, float]:
+        deltas = torch.cat([value for value, _ in samples]).flatten(2).abs()
+        mask = torch.cat([mask for _, mask in samples])[:, None, None]
+        is_finite = torch.isfinite(deltas)
+        finite = mask & is_finite
+        valid = deltas.masked_fill(~finite, 0)
+        totals = torch.stack(
+            (
+                valid.sum(dim=(0, 2)),
+                finite.sum(dim=(0, 2)),
+                (mask & ~is_finite).sum(dim=(0, 2)),
+            )
+        )
+        maxima = valid.amax(dim=(0, 2))
+        if self._world_size > 1:
+            torch.distributed.all_reduce(totals, op=torch.distributed.ReduceOp.SUM)
+            torch.distributed.all_reduce(maxima, op=torch.distributed.ReduceOp.MAX)
+        sums, counts, nonfinite = totals.tolist()
+        metrics = {}
+        names = ("mu", "sigma", "logprob", "rescored_old_logprob")
+        for name, total, count, maximum, bad in zip(
+            names, sums, counts, maxima.tolist(), nonfinite, strict=True
+        ):
+            prefix = f"actor/pre_update_transition_{name}"
+            metrics[f"{prefix}_abs_mean"] = total / count if count else float("nan")
+            metrics[f"{prefix}_abs_max"] = maximum if count else float("nan")
+            metrics[f"{prefix}_finite_count"] = count
+            metrics[f"{prefix}_nonfinite_count"] = bad
+        return metrics
 
     def _global_batch_approx_kl(self, samples: torch.Tensor) -> tuple[float, int]:
         totals = ppo_approx_kl_totals(
@@ -1577,7 +1628,17 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         is_last: bool,
         critic_ev_stats: Optional[torch.Tensor] = None,
         pre_update_samples: list[torch.Tensor] | None = None,
+        transition_samples: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
     ) -> None:
+        forward_inputs = micro_batch.get("forward_inputs")
+        if (
+            transition_samples is None
+            and forward_inputs is not None
+            and "rollout_transition" in forward_inputs
+        ):
+            forward_inputs = dict(forward_inputs)
+            forward_inputs.pop("rollout_transition")
+            micro_batch = {**micro_batch, "forward_inputs": forward_inputs}
         micro_batch = put_tensor_device(micro_batch, self.device)
         backward_ctx = self.before_micro_batch(self.model, is_last_micro_batch=is_last)
         advantages = micro_batch["advantages"]
@@ -1669,17 +1730,23 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                     self.cfg.algorithm.clip_log_ratio_max
                 )
 
-        if pre_update_samples is not None:
+        if pre_update_samples is not None or transition_samples is not None:
             with torch.no_grad():
                 # Match the PPO loss's chunk aggregation and mask, before ratio clipping.
                 ppo_inputs = preprocess_loss_inputs(**loss_kwargs)
-                log_ratio = ppo_inputs["logprobs"] - ppo_inputs["old_logprobs"]
                 mask = ppo_inputs["loss_mask"]
                 if mask is None:
-                    mask = torch.ones_like(log_ratio, dtype=torch.bool)
-                pre_update_samples.append(
-                    torch.stack((log_ratio.flatten(), mask.flatten()), dim=-1)
-                )
+                    mask = torch.ones_like(ppo_inputs["logprobs"], dtype=torch.bool)
+                if pre_update_samples is not None:
+                    log_ratio = ppo_inputs["logprobs"] - ppo_inputs["old_logprobs"]
+                    pre_update_samples.append(
+                        torch.stack((log_ratio.flatten(), mask.flatten()), dim=-1)
+                    )
+                if transition_samples is not None:
+                    deltas = output_dict.get("transition_deltas")
+                    if deltas is None:
+                        raise ValueError("Missing GR00T N1.6 rollout transition diagnostics")
+                    transition_samples.append((deltas, mask.reshape(-1).bool()))
 
         loss, metrics_data = policy_loss(**loss_kwargs)
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
