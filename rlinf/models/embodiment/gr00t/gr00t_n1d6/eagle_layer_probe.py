@@ -22,9 +22,17 @@ from transformers.feature_extraction_utils import BatchFeature
 class EagleLayerProbe:
     """Compare sample zero in two Eagle3 SigLIP2/Qwen forwards without altering them."""
 
-    def __init__(self) -> None:
+    def __init__(self, comparison: str = "single") -> None:
         self.metrics: dict[str, float] = {}
         self._batch: dict[str, torch.Tensor] = {}
+        self._comparison = comparison
+
+    def for_neighbors(self) -> "EagleLayerProbe":
+        """Reuse the original batch reference without duplicating CPU snapshots."""
+        probe = EagleLayerProbe(comparison="neighbor")
+        probe._batch = self._batch.copy()
+        probe.metrics = self.metrics.copy()
+        return probe
 
     def _record(
         self,
@@ -57,7 +65,7 @@ class EagleLayerProbe:
         peak, flat_idx = safe.max(dim=0)
         total = delta.masked_fill(~finite, 0).sum()
         # One device sync per stage. Host-side peak coordinates aren't needed
-        # until the singleton has produced the statistics.
+        # until the comparison has produced the statistics.
         stats = [count, total / count.clamp_min(1), peak]
         if token_positions is not None and image_tokens is not None:
             token_idx = flat_idx // width
@@ -81,7 +89,7 @@ class EagleLayerProbe:
                 "peak_channel",
                 "peak_is_image",
                 "peak_batch",
-                "peak_single",
+                f"peak_{self._comparison}",
             )
             for key, val in zip(names, position, strict=True):
                 self.metrics[f"{prefix}/{key}"] = val
@@ -120,7 +128,7 @@ class EagleLayerProbe:
         project_rows = int(token_counts[0].item())
         total_project_rows = int(token_counts.sum().item())
         batch_size = inputs.input_ids.shape[0]
-        side = "batch" if capture else "single"
+        side = "batch" if capture else self._comparison
         vision_rows = 0
         mismatched_samples = 0
         patches = None

@@ -19,6 +19,7 @@ import torch
 from torch import nn
 from transformers.feature_extraction_utils import BatchFeature
 
+from rlinf.models.embodiment.gr00t.gr00t_n1d6.batch_probe import replace_eagle_neighbors
 from rlinf.models.embodiment.gr00t.gr00t_n1d6.eagle_layer_probe import EagleLayerProbe
 
 
@@ -39,8 +40,9 @@ class _ShiftPacked(nn.Module):
 
 
 class _Vision(nn.Module):
-    def __init__(self):
+    def __init__(self, mix_neighbors=False):
         super().__init__()
+        self.mix_neighbors = mix_neighbors
         self.embeddings = _Embeddings()
         self.encoder = nn.Module()
         self.encoder.layers = nn.ModuleList([nn.Identity(), _ShiftPacked()])
@@ -49,6 +51,8 @@ class _Vision(nn.Module):
         hidden, *_ = self.embeddings(pixels)
         hidden = self.encoder.layers[0](hidden)
         (hidden,) = self.encoder.layers[1](hidden)
+        if self.mix_neighbors:
+            hidden = hidden + hidden.mean(dim=1, keepdim=True)
         return SimpleNamespace(last_hidden_state=hidden)
 
 
@@ -66,13 +70,13 @@ class _LM(nn.Module):
 
 
 class _Backbone(nn.Module):
-    def __init__(self):
+    def __init__(self, mix_neighbors=False):
         super().__init__()
         self.model = nn.Module()
         self.model.image_token_index = 9
         self.model.downsample_ratio = 0.5
         self.model.vision_model = nn.Module()
-        self.model.vision_model.vision_model = _Vision()
+        self.model.vision_model.vision_model = _Vision(mix_neighbors)
         self.model.mlp1 = nn.Identity()
         self.model.language_model = _LM()
 
@@ -137,6 +141,60 @@ class EagleLayerProbeTest(unittest.TestCase):
         self.assertEqual(probe.metrics["eagle/projector/batch_token_delta"], 0)
         self.assertEqual(probe.metrics["eagle/projector/batch_mismatched_samples"], 2)
         self.assertNotIn("projector/output", probe._batch)
+
+    def test_fixed_b4_neighbor_probe_detects_only_content_dependence(self):
+        ids = torch.tensor([[0, 9, 3], [0, 9, 4], [0, 9, 5], [0, 9, 6]])
+        pixels = torch.arange(32, dtype=torch.float32).reshape(4, 4, 2)
+        batch = BatchFeature(
+            data={"input_ids": ids, "attention_mask": ids != 0, "pixel_values": pixels}
+        )
+        for mix_neighbors in (False, True):
+            with self.subTest(mix_neighbors=mix_neighbors):
+                backbone = _Backbone(mix_neighbors)
+                original = EagleLayerProbe()
+                original.forward(backbone, batch, capture=True)
+                probe = original.for_neighbors()
+                probe.forward(backbone, replace_eagle_neighbors(batch), capture=False)
+                self.assertTrue(original._batch)
+                self.assertFalse(probe._batch)
+                self.assertEqual(probe.metrics["eagle/vision/patch_input/abs_max"], 0)
+                self.assertEqual(probe.metrics["eagle/vision/layer_01/abs_max"], 0)
+                self.assertEqual(probe.metrics["eagle/projector/neighbor_token_delta"], 0)
+                output_delta = probe.metrics["eagle/text/output/abs_max"]
+                if mix_neighbors:
+                    self.assertGreater(output_delta, 0)
+                    self.assertIn("eagle/text/output/peak_neighbor", probe.metrics)
+                else:
+                    self.assertEqual(output_delta, 0)
+
+    def test_replacement_preserves_pixels_for_sample_zero_and_media_layout(self):
+        ids = torch.arange(12).reshape(4, 3)
+        sizes = torch.ones((8, 2), dtype=torch.int64)
+        flat = torch.arange(96, dtype=torch.bfloat16).reshape(8, 3, 2, 2)
+        flat[2].zero_()
+        batched = flat.reshape(4, 2, 3, 2, 2)
+        for pixels, first in ((flat, 2), (batched, 1), (list(flat), 2), (tuple(flat), 2)):
+            with self.subTest(layout=type(pixels), first=first):
+                inputs = BatchFeature(
+                    data={
+                        "input_ids": ids,
+                        "attention_mask": ids != 0,
+                        "pixel_values": pixels,
+                        "image_sizes": sizes,
+                    }
+                )
+                before = torch.stack(list(pixels))
+                changed = replace_eagle_neighbors(inputs)
+                self.assertIs(type(changed.pixel_values), type(pixels))
+                self.assertIs(changed.input_ids, inputs.input_ids)
+                self.assertIs(changed.attention_mask, inputs.attention_mask)
+                self.assertIs(changed.image_sizes, inputs.image_sizes)
+                after = torch.stack(list(changed.pixel_values))
+                torch.testing.assert_close(before, torch.stack(list(inputs.pixel_values)))
+                torch.testing.assert_close(after[:first], before[:first])
+                self.assertTrue((after[first:] != before[first:]).all())
+        with self.assertRaisesRegex(AssertionError, "exactly four"):
+            replace_eagle_neighbors(BatchFeature(data={"input_ids": ids[:2]}))
 
     def test_hooks_are_removed_when_backbone_raises(self):
         backbone = _Backbone()

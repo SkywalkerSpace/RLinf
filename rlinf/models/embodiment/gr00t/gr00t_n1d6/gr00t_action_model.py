@@ -33,6 +33,7 @@ from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
 from rlinf.models.embodiment.gr00t.gr00t_n1d6.batch_probe import (
     BatchProbeTransition,
     compare_batch_sample,
+    replace_eagle_neighbors,
     slice_eagle_input,
 )
 from rlinf.models.embodiment.gr00t.gr00t_n1d6.eagle_layer_probe import EagleLayerProbe
@@ -942,6 +943,7 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
             mode=mode,
             batch_probe=kwargs.get("batch_probe", False),
             eagle_layer_probe=kwargs.get("eagle_layer_probe", False),
+            eagle_neighbor_probe=kwargs.get("eagle_neighbor_probe", False),
         )
         unnormalized_action = self._get_unnormalized_action(
             normalized_action, state=decode_state
@@ -1252,6 +1254,7 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
         mode: Literal["train", "eval"] = "train",
         batch_probe: bool = False,
         eagle_layer_probe: bool = False,
+        eagle_neighbor_probe: bool = False,
     ):
         if "eagle_input_ids" in normalized_input:
             normalized_input["input_ids"] = normalized_input["eagle_input_ids"]
@@ -1271,12 +1274,17 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
         normalized_input = {k: v for k, v in normalized_input.items() if v is not None}
 
         backbone_inputs, action_inputs = self.prepare_input(normalized_input)
+        batch_size = action_inputs.state.shape[0]
         batch_probe = (
-            (batch_probe or eagle_layer_probe)
+            (batch_probe or eagle_layer_probe or eagle_neighbor_probe)
             and mode == "train"
-            and action_inputs.state.shape[0] > 1
+            and (batch_size == 4 if eagle_neighbor_probe else batch_size > 1)
         )
-        eagle_probe = EagleLayerProbe() if batch_probe and eagle_layer_probe else None
+        eagle_probe = (
+            EagleLayerProbe()
+            if batch_probe and (eagle_layer_probe or eagle_neighbor_probe)
+            else None
+        )
         backbone_outputs = (
             eagle_probe.forward(self.backbone, backbone_inputs, capture=True)
             if eagle_probe is not None
@@ -1350,7 +1358,12 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
         }
 
         if batch_probe:
-            result["batch_probe_metrics"] = self._probe_single_sample(
+            neighbor = (
+                eagle_probe.for_neighbors()
+                if eagle_neighbor_probe and eagle_probe is not None
+                else None
+            )
+            metrics = self._probe_single_sample(
                 backbone_inputs,
                 action_inputs,
                 raw,
@@ -1358,6 +1371,15 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
                 rlinf_outputs["batch_transition"],
                 eagle_probe,
             )
+            if neighbor is not None:
+                with torch.no_grad():
+                    changed = replace_eagle_neighbors(backbone_inputs)
+                    replay = neighbor.forward(self.backbone, changed, capture=False)
+                metrics.update({f"neighbor/{k}": v for k, v in neighbor.metrics.items()})
+                for key in ("backbone_attention_mask", "image_mask"):
+                    mismatched = (backbone_outputs[key][:1] != replay[key][:1]).sum()
+                    metrics[f"neighbor/{key}_mismatch_count"] = float(mismatched.item())
+            result["batch_probe_metrics"] = metrics
 
         for key in ["input_ids", "attention_mask", "pixel_values", "image_sizes"]:
             if key in result["forward_inputs"]:

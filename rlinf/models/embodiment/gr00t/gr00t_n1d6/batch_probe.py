@@ -53,6 +53,35 @@ def slice_eagle_input(inputs: BatchFeature) -> BatchFeature:
     return BatchFeature(data=sample)
 
 
+def replace_eagle_neighbors(inputs: BatchFeature) -> BatchFeature:
+    """Perturb only neighbor pixels, leaving the original B=4 batch untouched."""
+    batch_size = inputs.input_ids.shape[0]
+    assert batch_size == 4, "Eagle neighbor probe requires exactly four samples"
+    pixels = inputs.pixel_values
+    if isinstance(pixels, torch.Tensor) and pixels.ndim == 5:
+        assert pixels.shape[0] == batch_size, "Unexpected Eagle pixel batch size"
+        first = 1
+    else:
+        assert len(pixels) > 0 and len(pixels) % batch_size == 0, (
+            "Expected a fixed number of Eagle pixel entries per sample"
+        )
+        first = len(pixels) // batch_size
+
+    def perturb(value: torch.Tensor) -> torch.Tensor:
+        # A deterministic stress input: every finite pixel changes, even zero.
+        result = value.neg()
+        return result.masked_fill_(result == 0, 1)
+
+    if isinstance(pixels, torch.Tensor):
+        replacement = pixels.clone()
+        replacement[first:] = perturb(pixels[first:])
+    else:
+        entries = list(pixels[:first])
+        entries.extend(perturb(image) for image in pixels[first:])
+        replacement = tuple(entries) if isinstance(pixels, tuple) else entries
+    return BatchFeature(data={**inputs, "pixel_values": replacement})
+
+
 def compare_batch_sample(
     raw: torch.Tensor,
     processed: BatchFeature,

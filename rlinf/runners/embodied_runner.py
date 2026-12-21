@@ -389,8 +389,9 @@ class EmbodiedRunner:
             f"train/{k}": v
             for k, v in self._aggregate_numeric_metrics(actor_training_metrics).items()
         }
-        if self.cfg.rollout.get("batch_vs_single_probe", False) or self.cfg.rollout.get(
-            "eagle_layer_probe", False
+        if any(
+            self.cfg.rollout.get(key, False)
+            for key in ("batch_vs_single_probe", "eagle_layer_probe", "eagle_neighbor_probe")
         ):
             rollout_results = rollout_handle.wait()
             for rank, result in enumerate(rollout_results):
