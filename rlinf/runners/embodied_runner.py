@@ -389,6 +389,17 @@ class EmbodiedRunner:
             f"train/{k}": v
             for k, v in self._aggregate_numeric_metrics(actor_training_metrics).items()
         }
+        if self.cfg.rollout.get("batch_vs_single_probe", False):
+            rollout_results = rollout_handle.wait()
+            for rank, result in enumerate(rollout_results):
+                if not result or "batch_probe_metrics" not in result:
+                    continue
+                prefix = "rollout/batch_vs_single"
+                if len(rollout_results) > 1:
+                    prefix += f"/rank_{rank}"
+                rollout_metrics.update(
+                    {f"{prefix}/{k}": v for k, v in result["batch_probe_metrics"].items()}
+                )
 
         self.metric_logger.log(env_metrics, step)
         self.metric_logger.log(rollout_metrics, step)

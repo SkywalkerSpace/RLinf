@@ -71,6 +71,8 @@ class MultiStepRolloutWorker(Worker):
         )
         self.eval_rollout_epoch = eval_env_cfg.rollout_epoch if self.enable_eval else 1
         self.collect_transitions = self.cfg.rollout.get("collect_transitions", False)
+        self._batch_probe_pending = False
+        self._batch_probe_metrics: dict[str, float] | None = None
         self.expert_model = None
 
         self.total_num_train_envs = (
@@ -502,10 +504,16 @@ class MultiStepRolloutWorker(Worker):
                 )
                 expert_label_flag = True
             else:
+                if self._batch_probe_pending and kwargs.get("mode") == "train":
+                    kwargs = {**kwargs, "batch_probe": True}
                 actions, result = self.hf_model.predict_action_batch(
                     env_obs=env_obs,
                     **kwargs,
                 )
+                probe_metrics = result.pop("batch_probe_metrics", None)
+                if probe_metrics is not None:
+                    self._batch_probe_metrics = probe_metrics
+                    self._batch_probe_pending = False
 
             # Decide re-label or not
             if (
@@ -687,6 +695,10 @@ class MultiStepRolloutWorker(Worker):
         input_channel: Channel,
         output_channel: Channel,
     ):
+        self._batch_probe_metrics = None
+        self._batch_probe_pending = self.cfg.rollout.get(
+            "batch_vs_single_probe", False
+        ) and SupportedModel(self.model_cfg.model_type) == SupportedModel.GR00T_N1D6
         if self.enable_offload:
             self.reload_model()
 
@@ -699,6 +711,11 @@ class MultiStepRolloutWorker(Worker):
 
         if self.enable_offload:
             self.offload_model()
+
+        self._batch_probe_pending = False
+        if self._batch_probe_metrics is not None:
+            return {"batch_probe_metrics": self._batch_probe_metrics}
+        return None
 
     async def evaluate(self, input_channel: Channel, output_channel: Channel):
         if self.enable_offload:

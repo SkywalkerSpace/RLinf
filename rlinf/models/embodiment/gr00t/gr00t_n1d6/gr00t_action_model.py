@@ -30,6 +30,11 @@ from torch.distributions import Normal
 from transformers.feature_extraction_utils import BatchFeature
 
 from rlinf.models.embodiment.base_policy import BasePolicy, ForwardType
+from rlinf.models.embodiment.gr00t.gr00t_n1d6.batch_probe import (
+    BatchProbeTransition,
+    compare_batch_sample,
+    slice_eagle_input,
+)
 from rlinf.models.embodiment.gr00t.simulation_io import (
     ACTION_CONVERSION_N1D6,
     OBS_CONVERSION,
@@ -338,12 +343,19 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
             "state": self._feature_probe(state),
         }
 
+    def _encode_state(self, action_input: BatchFeature, embodiment_id) -> torch.Tensor:
+        state_encoder = self._get_component("state_encoder")
+        if state_encoder is None:
+            return action_input.state
+        return state_encoder(action_input.state, embodiment_id)
+
     def get_rl_action(
         self,
         backbone_output: BatchFeature,
         action_input: BatchFeature,
         mode: Literal["train", "eval"] = "train",
         compute_values=True,
+        batch_probe: bool = False,
     ) -> BatchFeature:
         if hasattr(backbone_output, "backbone_features"):
             backbone_output = self._process_backbone_output(backbone_output)
@@ -355,12 +367,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         embodiment_id = (
             action_input.embodiment_id if hasattr(action_input, "embodiment_id") else 0
         )
-        state_encoder = self._get_component("state_encoder")
-        state_features = (
-            state_encoder(action_input.state, embodiment_id)
-            if state_encoder is not None
-            else action_input.state
-        )
+        state_features = self._encode_state(action_input, embodiment_id)
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
         # Preserve the historical eval trajectory and RNG. PPO samples and
@@ -375,6 +382,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         chains = [x_t]
         log_probs = []
         transition = None
+        batch_transition = None
         diagnose_transition = mode == "train" and self.rl_config.get(
             "ppo_transition_diagnostics", False
         )
@@ -404,6 +412,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         for idx in range(num_steps):
             stochastic_step = bool(idx == denoise_inds[0][idx])
             capture = diagnose_transition and stochastic_step
+            capture_batch = batch_probe and stochastic_step and batch_transition is None
             outputs = self.sample_mean_var_val(
                 vl_embs=vl_embs,
                 idx=idx,
@@ -415,9 +424,13 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
                 compute_values=compute_values,
                 backbone_output=backbone_output,
                 transition_dtype=transition_dtype,
-                return_velocity=capture,
+                return_velocity=capture or capture_batch,
             )
             x_t_mean, x_t_std = outputs[:2]
+            if capture_batch:
+                batch_transition = BatchProbeTransition(
+                    idx, x_t[:1], state_features[:1], outputs[2][:1]
+                )
             if capture:
                 probe = self._transition_probe(
                     x_t_mean,
@@ -462,6 +475,11 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
             "prev_values": values,
             "denoise_inds": denoise_inds,
             **({"rollout_transition": transition} if transition is not None else {}),
+            **(
+                {"batch_transition": batch_transition}
+                if batch_transition is not None
+                else {}
+            ),
         }
 
     def forward(
@@ -486,12 +504,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         embodiment_id = (
             action_input.embodiment_id if hasattr(action_input, "embodiment_id") else 0
         )
-        state_encoder = self._get_component("state_encoder")
-        state_features = (
-            state_encoder(action_input.state, embodiment_id)
-            if state_encoder is not None
-            else action_input.state
-        )
+        state_features = self._encode_state(action_input, embodiment_id)
         batch_size = vl_embs.shape[0]
 
         chains_log_probs = []
@@ -923,7 +936,9 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
                 "attention_mask"
             ]
 
-        normalized_action, result = self._get_rl_action(normalized_input, mode=mode)
+        normalized_action, result = self._get_rl_action(
+            normalized_input, mode=mode, batch_probe=kwargs.get("batch_probe", False)
+        )
         unnormalized_action = self._get_unnormalized_action(
             normalized_action, state=decode_state
         )
@@ -1183,10 +1198,46 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
         )
         return decoded
 
+    @torch.no_grad()
+    def _probe_single_sample(
+        self,
+        backbone_inputs: BatchFeature,
+        action_inputs: BatchFeature,
+        raw: torch.Tensor,
+        backbone_outputs: BatchFeature,
+        transition: BatchProbeTransition,
+    ) -> dict[str, float]:
+        single = self.backbone(slice_eagle_input(backbone_inputs))
+        single_raw = single.backbone_features
+        single = self.action_head._process_backbone_output(single)
+        embodiment_id = (
+            action_inputs.embodiment_id[:1] if "embodiment_id" in action_inputs else 0
+        )
+        state = self.action_head._encode_state(
+            BatchFeature(data={"state": action_inputs.state[:1]}), embodiment_id
+        )
+        # Replay only the selected velocity forward, not the stochastic sampler.
+        _, _, v_t = self.action_head.sample_mean_var_val(
+            vl_embs=single.backbone_features,
+            denoise_steps=self.action_head.num_inference_timesteps,
+            x_t=transition.x_t,
+            embodiment_id=embodiment_id,
+            state_features=state,
+            idx=transition.idx,
+            mode="train",
+            backbone_output=single,
+            transition_dtype=transition.x_t.dtype,
+            return_velocity=True,
+        )
+        return compare_batch_sample(
+            raw, backbone_outputs, transition, single_raw, single, state, v_t
+        )
+
     def _get_rl_action(
         self,
         normalized_input: dict[str, Any],
         mode: Literal["train", "eval"] = "train",
+        batch_probe: bool = False,
     ):
         if "eagle_input_ids" in normalized_input:
             normalized_input["input_ids"] = normalized_input["eagle_input_ids"]
@@ -1207,8 +1258,13 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
 
         backbone_inputs, action_inputs = self.prepare_input(normalized_input)
         backbone_outputs = self.backbone(backbone_inputs)
+        batch_probe = (
+            batch_probe and mode == "train" and action_inputs.state.shape[0] > 1
+        )
+        # The action head replaces backbone_features with the vlln output.
+        raw = backbone_outputs.backbone_features[:1].clone() if batch_probe else None
         action_head_outputs, rlinf_outputs = self.action_head.get_rl_action(
-            backbone_outputs, action_inputs, mode=mode
+            backbone_outputs, action_inputs, mode=mode, batch_probe=batch_probe
         )
         actions = rlinf_outputs["actions"]
         self.validate_data(
@@ -1271,6 +1327,15 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
             "prev_values": rlinf_outputs["prev_values"],
             "forward_inputs": forward_inputs,
         }
+
+        if batch_probe:
+            result["batch_probe_metrics"] = self._probe_single_sample(
+                backbone_inputs,
+                action_inputs,
+                raw,
+                backbone_outputs,
+                rlinf_outputs["batch_transition"],
+            )
 
         for key in ["input_ids", "attention_mask", "pixel_values", "image_sizes"]:
             if key in result["forward_inputs"]:
