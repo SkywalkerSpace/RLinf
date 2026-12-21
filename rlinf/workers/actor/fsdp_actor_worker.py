@@ -1531,27 +1531,27 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         return mean_metric_dict
 
     def _summarize_transition_samples(
-        self, samples: list[tuple[torch.Tensor, torch.Tensor]]
+        self, samples: list[tuple[dict[str, torch.Tensor], torch.Tensor]]
     ) -> dict[str, float]:
-        deltas = torch.cat([value for value, _ in samples]).flatten(2).abs()
-        mask = torch.cat([mask for _, mask in samples])[:, None, None]
-        is_finite = torch.isfinite(deltas)
-        finite = mask & is_finite
-        valid = deltas.masked_fill(~finite, 0)
-        totals = torch.stack(
-            (
-                valid.sum(dim=(0, 2)),
-                finite.sum(dim=(0, 2)),
-                (mask & ~is_finite).sum(dim=(0, 2)),
-            )
-        )
-        maxima = valid.amax(dim=(0, 2))
+        names = sorted(samples[0][0])
+        mask = torch.cat([mask for _, mask in samples])[:, None]
+        sums, counts, nonfinite, maxima = [], [], [], []
+        for name in names:
+            deltas = torch.cat([values[name].flatten(1) for values, _ in samples])
+            is_finite = torch.isfinite(deltas)
+            finite = mask & is_finite
+            valid = deltas.abs().masked_fill(~finite, 0)
+            sums.append(valid.sum())
+            counts.append(finite.sum())
+            nonfinite.append((mask & ~is_finite).sum())
+            maxima.append(valid.amax())
+        totals = torch.stack([torch.stack(values) for values in (sums, counts, nonfinite)])
+        maxima = torch.stack(maxima)
         if self._world_size > 1:
             torch.distributed.all_reduce(totals, op=torch.distributed.ReduceOp.SUM)
             torch.distributed.all_reduce(maxima, op=torch.distributed.ReduceOp.MAX)
         sums, counts, nonfinite = totals.tolist()
         metrics = {}
-        names = ("mu", "sigma", "logprob", "rescored_old_logprob")
         for name, total, count, maximum, bad in zip(
             names, sums, counts, maxima.tolist(), nonfinite, strict=True
         ):
@@ -1628,7 +1628,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         is_last: bool,
         critic_ev_stats: Optional[torch.Tensor] = None,
         pre_update_samples: list[torch.Tensor] | None = None,
-        transition_samples: list[tuple[torch.Tensor, torch.Tensor]] | None = None,
+        transition_samples: list[tuple[dict[str, torch.Tensor], torch.Tensor]] | None = None,
     ) -> None:
         forward_inputs = micro_batch.get("forward_inputs")
         if (

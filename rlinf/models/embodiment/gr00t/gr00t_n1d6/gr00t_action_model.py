@@ -178,6 +178,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         compute_values=False,
         backbone_output: Optional[BatchFeature] = None,
         transition_dtype: Optional[torch.dtype] = None,
+        return_velocity: bool = False,
     ):
         bsize = vl_embs.shape[0]
         device = vl_embs.device
@@ -299,7 +300,43 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
                 x_t_std = torch.zeros_like(t_input)
 
         x_t_mean = x0_pred * x0_weight + x1_pred * x1_weight
+        if return_velocity:
+            return x_t_mean, x_t_std, v_t
         return x_t_mean, x_t_std
+
+    @staticmethod
+    @torch.no_grad()
+    def _feature_probe(features: torch.Tensor, mask: torch.Tensor | None = None):
+        """Sample up to 256 coordinates across valid tokens and hidden channels."""
+        batch, tokens, width = features.shape
+        count = min(256, tokens * width)
+        positions = torch.arange(count, device=features.device)
+        if mask is None:
+            flat_indices = positions * (tokens * width - 1) // max(count - 1, 1)
+            return features.reshape(batch, -1)[:, flat_indices].float()
+
+        cumulative = mask.to(device=features.device, dtype=torch.bool).cumsum(dim=1)
+        valid_tokens = cumulative[:, -1:]
+        flat_indices = (
+            positions * (valid_tokens.clamp_min(1) * width - 1) // max(count - 1, 1)
+        )
+        token_ranks = flat_indices // width + 1
+        token_indices = torch.searchsorted(cumulative, token_ranks).clamp_max(tokens - 1)
+        batch_indices = torch.arange(batch, device=features.device)[:, None]
+        probe = features[batch_indices, token_indices, flat_indices % width].float()
+        return probe.masked_fill(valid_tokens == 0, 0)
+
+    @torch.no_grad()
+    def _transition_probe(self, mean, sigma, x_t, v_t, vl_embs, state, backbone_output):
+        mask = getattr(backbone_output, "backbone_attention_mask", None)
+        return {
+            "mu": mean[:, : self.action_chunk, : self.action_dim],
+            "sigma": sigma[:, : self.action_chunk, : self.action_dim],
+            "x_t": x_t,
+            "v_t": v_t,
+            "backbone": self._feature_probe(vl_embs, mask),
+            "state": self._feature_probe(state),
+        }
 
     def get_rl_action(
         self,
@@ -365,8 +402,9 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         denoise_inds = denoise_inds[None].repeat(batch_size, 1)
 
         for idx in range(num_steps):
-            stochastic_step = idx == denoise_inds[0][idx]
-            x_t_mean, x_t_std = self.sample_mean_var_val(
+            stochastic_step = bool(idx == denoise_inds[0][idx])
+            capture = diagnose_transition and stochastic_step
+            outputs = self.sample_mean_var_val(
                 vl_embs=vl_embs,
                 idx=idx,
                 x_t=x_t,
@@ -377,21 +415,29 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
                 compute_values=compute_values,
                 backbone_output=backbone_output,
                 transition_dtype=transition_dtype,
+                return_velocity=capture,
             )
+            x_t_mean, x_t_std = outputs[:2]
+            if capture:
+                probe = self._transition_probe(
+                    x_t_mean,
+                    x_t_std,
+                    x_t,
+                    outputs[2],
+                    vl_embs,
+                    state_features,
+                    backbone_output,
+                )
+                # Preserve FP32 bit patterns through the FSDP input cast.
+                transition = torch.cat(
+                    [value.flatten(1) for value in probe.values()], dim=1
+                ).view(torch.int32)
 
             noise = self.sample_noise(
                 x_t.shape, device, dtype=transition_dtype or torch.bfloat16
             )
             x_t = x_t_mean + noise * x_t_std
             log_prob = self.get_logprob_norm(x_t, x_t_mean, x_t_std)
-            if diagnose_transition and stochastic_step:
-                action_slice = (
-                    slice(None), slice(self.action_chunk), slice(self.action_dim)
-                )
-                # Transport the FP32 bit pattern unchanged through FSDP.
-                transition = torch.stack(
-                    (x_t_mean[action_slice], x_t_std[action_slice]), dim=1
-                ).view(torch.int32)
 
             chains.append(x_t)
             log_probs.append(log_prob)
@@ -464,7 +510,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
             denoise_ind = denoise_inds[:, idx]
             chains_pre = chains[torch.arange(batch_size), denoise_ind]
             chains_next = chains[torch.arange(batch_size), denoise_ind + 1]
-            x_t_mean, x_t_std = self.sample_mean_var_val(
+            outputs = self.sample_mean_var_val(
                 vl_embs=vl_embs,
                 idx=denoise_ind,
                 x_t=chains_pre,
@@ -475,7 +521,9 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
                 compute_values=compute_values,
                 backbone_output=backbone_output,
                 transition_dtype=torch.float32,
+                return_velocity=rollout_transition is not None,
             )
+            x_t_mean, x_t_std = outputs[:2]
             log_probs = self.get_logprob_norm(chains_next, x_t_mean, x_t_std)
             chains_log_probs.append(log_probs)
 
@@ -493,17 +541,28 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
 
         # The diagnostic is only enabled for single-transition PPO.
         with torch.no_grad():
-            old_mu, old_sigma = (
-                rollout_transition.contiguous().view(torch.float32).unbind(1)
+            probe = self._transition_probe(
+                x_t_mean,
+                x_t_std,
+                chains_pre,
+                outputs[2],
+                vl_embs,
+                state_features,
+                backbone_output,
             )
-            steps, dims = old_mu.shape[-2:]
-            diagnostic = {
-                "mu": x_t_mean[:, :steps, :dims] - old_mu,
-                "sigma": x_t_std[:, :steps, :dims] - old_sigma,
-                "rescored_old_logprob": self.get_logprob_norm(
-                    chains_next[:, :steps, :dims], old_mu, old_sigma
-                ),
+            packed = rollout_transition.contiguous().view(torch.float32)
+            old_parts = packed.split(
+                [value.flatten(1).shape[-1] for value in probe.values()], dim=1
+            )
+            old = {
+                name: part.reshape_as(value)
+                for (name, value), part in zip(probe.items(), old_parts, strict=True)
             }
+            diagnostic = {name: value - old[name] for name, value in probe.items()}
+            steps, dims = old["mu"].shape[-2:]
+            diagnostic["rescored_old_logprob"] = self.get_logprob_norm(
+                chains_next[:, :steps, :dims], old["mu"], old["sigma"]
+            )
         return chains_log_probs, chains_values, diagnostic
 
     def sample_noise(self, shape, device, dtype=torch.bfloat16):
@@ -783,16 +842,16 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
             diagnostic = outputs[2]
             steps, dims = log_probs.shape[-2:]
             with torch.no_grad():
-                result["transition_deltas"] = torch.stack(
-                    (
-                        diagnostic["mu"][:, :steps, :dims],
-                        diagnostic["sigma"][:, :steps, :dims],
-                        result["logprobs"] - result["prev_logprobs"],
+                result["transition_deltas"] = {
+                    **diagnostic,
+                    "mu": diagnostic["mu"][:, :steps, :dims],
+                    "sigma": diagnostic["sigma"][:, :steps, :dims],
+                    "logprob": result["logprobs"] - result["prev_logprobs"],
+                    "rescored_old_logprob": (
                         diagnostic["rescored_old_logprob"][:, :steps, :dims]
-                        - result["prev_logprobs"],
+                        - result["prev_logprobs"]
                     ),
-                    dim=1,
-                )
+                }
         return result
 
     @torch.no_grad()
