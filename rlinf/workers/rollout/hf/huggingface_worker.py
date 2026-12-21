@@ -505,7 +505,11 @@ class MultiStepRolloutWorker(Worker):
                 expert_label_flag = True
             else:
                 if self._batch_probe_pending and kwargs.get("mode") == "train":
-                    kwargs = {**kwargs, "batch_probe": True}
+                    kwargs = {
+                        **kwargs,
+                        "batch_probe": True,
+                        "eagle_layer_probe": self.cfg.rollout.get("eagle_layer_probe", False),
+                    }
                 actions, result = self.hf_model.predict_action_batch(
                     env_obs=env_obs,
                     **kwargs,
@@ -696,8 +700,9 @@ class MultiStepRolloutWorker(Worker):
         output_channel: Channel,
     ):
         self._batch_probe_metrics = None
-        self._batch_probe_pending = self.cfg.rollout.get(
-            "batch_vs_single_probe", False
+        self._batch_probe_pending = (
+            self.cfg.rollout.get("batch_vs_single_probe", False)
+            or self.cfg.rollout.get("eagle_layer_probe", False)
         ) and SupportedModel(self.model_cfg.model_type) == SupportedModel.GR00T_N1D6
         if self.enable_offload:
             self.reload_model()

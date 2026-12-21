@@ -35,6 +35,7 @@ from rlinf.models.embodiment.gr00t.gr00t_n1d6.batch_probe import (
     compare_batch_sample,
     slice_eagle_input,
 )
+from rlinf.models.embodiment.gr00t.gr00t_n1d6.eagle_layer_probe import EagleLayerProbe
 from rlinf.models.embodiment.gr00t.simulation_io import (
     ACTION_CONVERSION_N1D6,
     OBS_CONVERSION,
@@ -937,7 +938,10 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
             ]
 
         normalized_action, result = self._get_rl_action(
-            normalized_input, mode=mode, batch_probe=kwargs.get("batch_probe", False)
+            normalized_input,
+            mode=mode,
+            batch_probe=kwargs.get("batch_probe", False),
+            eagle_layer_probe=kwargs.get("eagle_layer_probe", False),
         )
         unnormalized_action = self._get_unnormalized_action(
             normalized_action, state=decode_state
@@ -1206,8 +1210,14 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
         raw: torch.Tensor,
         backbone_outputs: BatchFeature,
         transition: BatchProbeTransition,
+        eagle_probe: EagleLayerProbe | None,
     ) -> dict[str, float]:
-        single = self.backbone(slice_eagle_input(backbone_inputs))
+        single_inputs = slice_eagle_input(backbone_inputs)
+        single = (
+            eagle_probe.forward(self.backbone, single_inputs, capture=False)
+            if eagle_probe is not None
+            else self.backbone(single_inputs)
+        )
         single_raw = single.backbone_features
         single = self.action_head._process_backbone_output(single)
         embodiment_id = (
@@ -1229,15 +1239,19 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
             transition_dtype=transition.x_t.dtype,
             return_velocity=True,
         )
-        return compare_batch_sample(
+        metrics = compare_batch_sample(
             raw, backbone_outputs, transition, single_raw, single, state, v_t
         )
+        if eagle_probe is not None:
+            metrics.update(eagle_probe.metrics)
+        return metrics
 
     def _get_rl_action(
         self,
         normalized_input: dict[str, Any],
         mode: Literal["train", "eval"] = "train",
         batch_probe: bool = False,
+        eagle_layer_probe: bool = False,
     ):
         if "eagle_input_ids" in normalized_input:
             normalized_input["input_ids"] = normalized_input["eagle_input_ids"]
@@ -1257,9 +1271,16 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
         normalized_input = {k: v for k, v in normalized_input.items() if v is not None}
 
         backbone_inputs, action_inputs = self.prepare_input(normalized_input)
-        backbone_outputs = self.backbone(backbone_inputs)
         batch_probe = (
-            batch_probe and mode == "train" and action_inputs.state.shape[0] > 1
+            (batch_probe or eagle_layer_probe)
+            and mode == "train"
+            and action_inputs.state.shape[0] > 1
+        )
+        eagle_probe = EagleLayerProbe() if batch_probe and eagle_layer_probe else None
+        backbone_outputs = (
+            eagle_probe.forward(self.backbone, backbone_inputs, capture=True)
+            if eagle_probe is not None
+            else self.backbone(backbone_inputs)
         )
         # The action head replaces backbone_features with the vlln output.
         raw = backbone_outputs.backbone_features[:1].clone() if batch_probe else None
@@ -1335,6 +1356,7 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
                 raw,
                 backbone_outputs,
                 rlinf_outputs["batch_transition"],
+                eagle_probe,
             )
 
         for key in ["input_ids", "attention_mask", "pixel_values", "image_sizes"]:
