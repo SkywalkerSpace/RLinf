@@ -39,6 +39,11 @@ def get_model(cfg: DictConfig, torch_dtype=torch.bfloat16):
     AutoConfig.register("Gr00tN1d6", Gr00tN1d6Config)
     AutoModel.register(Gr00tN1d6Config, Gr00tN1d6)
 
+    # Match N1.7's PPO scoring fix for different rollout and actor batch sizes.
+    # This setting is process-wide for CUDA BF16 GEMMs in the worker.
+    if torch_dtype == torch.bfloat16:
+        torch.backends.cuda.matmul.allow_bf16_reduced_precision_reduction = False
+
     from rlinf.utils.patcher import Patcher
 
     Patcher.clear()
