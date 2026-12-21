@@ -14,6 +14,7 @@
 
 import json
 import logging
+import math
 import random
 from pathlib import Path
 from typing import Any, Literal, Optional, Union
@@ -150,19 +151,17 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         return BatchFeature(data=action_inputs)
 
     def get_logprob_norm(self, sample, mu, sigma):
+        sample, mu, sigma = sample.float(), mu.float(), sigma.float()
+        # Deterministic denoising steps contribute zero to the PPO logprob.
+        deterministic = sigma == 0
+        sigma_safe = torch.where(deterministic, torch.ones_like(sigma), sigma)
         if self.rl_config.get("safe_get_logprob", False):
-            dist = Normal(loc=mu, scale=sigma)
-            return dist.log_prob(sample)
+            log_prob = Normal(loc=mu, scale=sigma_safe).log_prob(sample)
         else:
-            mask = sigma == 0
-            sigma_safe = torch.where(mask, torch.ones_like(sigma), sigma)
-            constant_term = -torch.log(sigma_safe) - 0.5 * torch.log(
-                2 * torch.pi * torch.ones_like(sample)
-            )
-            exponent_term = -0.5 * torch.pow((sample - mu) / sigma_safe, 2)
-            log_prob = constant_term + exponent_term
-            log_prob = torch.where(mask, torch.zeros_like(log_prob), log_prob)
-            return log_prob
+            standardized = (sample - mu) / sigma_safe
+            log_prob = -0.5 * (standardized.square() + math.log(2 * math.pi))
+            log_prob = log_prob - sigma_safe.log()
+        return log_prob.masked_fill(deterministic, 0.0)
 
     def set_global_step(self, global_step: int) -> None:
         self.global_step = global_step
@@ -178,6 +177,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         mode: Literal["train", "eval"] = "train",
         compute_values=False,
         backbone_output: Optional[BatchFeature] = None,
+        transition_dtype: Optional[torch.dtype] = None,
     ):
         bsize = vl_embs.shape[0]
         device = vl_embs.device
@@ -204,11 +204,13 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         timesteps_tensor = (
             (t_cont * self.num_timestep_buckets).to(torch.int64).to(device)
         )
+        # Keep the neural network in model precision, not the latent chain dtype.
+        model_x_t = x_t.to(vl_embs.dtype) if transition_dtype is not None else x_t
         action_encoder = self._get_component("action_encoder")
         action_features = (
-            action_encoder(x_t, timesteps_tensor, embodiment_id)
+            action_encoder(model_x_t, timesteps_tensor, embodiment_id)
             if action_encoder is not None
-            else x_t
+            else model_x_t
         )
         position_embedding = self._get_component("position_embedding")
         if (
@@ -256,8 +258,12 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         )
 
         timesteps = torch.linspace(
-            0, 1, denoise_steps + 1, device=device, dtype=vl_embs.dtype
+            0, 1, denoise_steps + 1, device=device, dtype=transition_dtype or vl_embs.dtype
         )
+        if transition_dtype is not None:
+            x_t = x_t.to(transition_dtype)
+            v_t = v_t.to(transition_dtype)
+            noise_level = noise_level.to(transition_dtype)
         t_input = timesteps[idx]
         delta = timesteps[idx + 1] - timesteps[idx]
         delta = delta[:, None, None].expand_as(x_t)
@@ -320,9 +326,12 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         )
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
+        # Preserve the historical eval trajectory and RNG. PPO samples and
+        # retains the full chain in FP32 so replay scores the same transition.
+        transition_dtype = torch.float32 if mode == "train" else None
         x_t = torch.randn(
             size=(batch_size, self.action_horizon, self.valid_action_dim),
-            dtype=vl_embs.dtype,
+            dtype=transition_dtype or vl_embs.dtype,
             device=device,
         )
 
@@ -348,32 +357,23 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         denoise_inds = denoise_inds[None].repeat(batch_size, 1)
 
         for idx in range(num_steps):
-            if idx == denoise_inds[0][idx]:
-                x_t_mean, x_t_std = self.sample_mean_var_val(
-                    vl_embs=vl_embs,
-                    idx=idx,
-                    x_t=x_t,
-                    embodiment_id=embodiment_id,
-                    state_features=state_features,
-                    mode="train",
-                    denoise_steps=num_steps,
-                    compute_values=compute_values,
-                    backbone_output=backbone_output,
-                )
-            else:
-                x_t_mean, x_t_std = self.sample_mean_var_val(
-                    vl_embs=vl_embs,
-                    idx=idx,
-                    x_t=x_t,
-                    embodiment_id=embodiment_id,
-                    state_features=state_features,
-                    mode="eval",
-                    denoise_steps=num_steps,
-                    compute_values=compute_values,
-                    backbone_output=backbone_output,
-                )
+            x_t_mean, x_t_std = self.sample_mean_var_val(
+                vl_embs=vl_embs,
+                idx=idx,
+                x_t=x_t,
+                embodiment_id=embodiment_id,
+                state_features=state_features,
+                mode="train" if idx == denoise_inds[0][idx] else "eval",
+                denoise_steps=num_steps,
+                compute_values=compute_values,
+                backbone_output=backbone_output,
+                transition_dtype=transition_dtype,
+            )
 
-            x_t = x_t_mean + self.sample_noise(x_t.shape, device) * x_t_std
+            noise = self.sample_noise(
+                x_t.shape, device, dtype=transition_dtype or torch.bfloat16
+            )
+            x_t = x_t_mean + noise * x_t_std
             log_prob = self.get_logprob_norm(x_t, x_t_mean, x_t_std)
 
             chains.append(x_t)
@@ -408,6 +408,9 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
         denoise_inds,
         compute_values=True,
     ):
+        if chains.dtype == torch.int32:
+            # PPO actor passes the FP32 bit pattern through FSDP as an integer tensor.
+            chains = chains.contiguous().view(torch.float32)
         if hasattr(backbone_output, "backbone_features"):
             backbone_output = self._process_backbone_output(backbone_output)
         vl_embs = (
@@ -428,7 +431,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
 
         chains_log_probs = []
         if self.rl_config.get("joint_logprob"):
-            num_steps = getattr(self.config, "num_steps", 1)
+            num_steps = self.num_inference_timesteps
             initial_log_prob = self.get_logprob_norm(
                 chains[:, 0],
                 torch.zeros_like(chains[:, 0]),
@@ -452,6 +455,7 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
                 denoise_steps=self.num_inference_timesteps,
                 compute_values=compute_values,
                 backbone_output=backbone_output,
+                transition_dtype=torch.float32,
             )
             log_probs = self.get_logprob_norm(chains_next, x_t_mean, x_t_std)
             chains_log_probs.append(log_probs)
@@ -467,10 +471,8 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
 
         return chains_log_probs, chains_values
 
-    def sample_noise(self, shape, device):
-        return torch.normal(
-            mean=0.0, std=1.0, size=shape, dtype=torch.bfloat16, device=device
-        )
+    def sample_noise(self, shape, device, dtype=torch.bfloat16):
+        return torch.normal(mean=0.0, std=1.0, size=shape, dtype=dtype, device=device)
 
     def get_value(self, vl_embs, state_features):
         bsize = vl_embs.shape[0]
@@ -714,13 +716,15 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
             : self.action_head.action_chunk,
             : self.valid_action_dim,
         ]
+        prev_logprobs = kwargs["prev_logprobs"]
+        if prev_logprobs.dtype == torch.int32:
+            prev_logprobs = prev_logprobs.contiguous().view(torch.float32)
         if self.action_head.rl_config.get("joint_logprob"):
             log_probs = log_probs.mean(dim=1)
-            prev_logprobs = kwargs["prev_logprobs"].mean(dim=1)
+            prev_logprobs = prev_logprobs.float().mean(dim=1)
         else:
             bsize = log_probs.shape[0]
             log_probs = log_probs[:, 0]
-            prev_logprobs = kwargs["prev_logprobs"]
             prev_logprobs = prev_logprobs[
                 torch.arange(bsize),
                 denoise_inds[:, 0],

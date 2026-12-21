@@ -1588,16 +1588,25 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         loss_mask_sum = micro_batch.get("loss_mask_sum", None)
         forward_inputs = micro_batch.get("forward_inputs", None)
 
+        model_type = SupportedModel(self.cfg.actor.model.model_type)
         kwargs = {}
-        if SupportedModel(self.cfg.actor.model.model_type) in [
-            SupportedModel.OPENVLA,
-            SupportedModel.OPENVLA_OFT,
-        ]:
+        if model_type in [SupportedModel.OPENVLA, SupportedModel.OPENVLA_OFT]:
             kwargs["temperature"] = self.cfg.rollout.sampling_params.temperature_train
             kwargs["top_k"] = self.cfg.rollout.sampling_params.top_k
-        elif SupportedModel(self.cfg.actor.model.model_type) in [
+        elif model_type == SupportedModel.GR00T_N1D6:
+            # FSDP mixed precision casts floating-point forward arguments, including
+            # nested dicts. Preserve the exact PPO samples and behavior logprobs
+            # across both the model and action-head FSDP boundaries.
+            chains = forward_inputs["chains"]
+            if chains.dtype != torch.float32 or prev_logprobs.dtype != torch.float32:
+                raise ValueError("GR00T N1.6 PPO replay requires FP32 rollout data")
+            forward_inputs = {
+                **forward_inputs,
+                "chains": chains.contiguous().view(torch.int32),
+            }
+            kwargs["prev_logprobs"] = prev_logprobs.contiguous().view(torch.int32)
+        elif model_type in [
             SupportedModel.GR00T,
-            SupportedModel.GR00T_N1D6,
             SupportedModel.GR00T_N1D7,
             SupportedModel.ABOT_M0,
         ]:
@@ -1614,7 +1623,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 **kwargs,
             )
 
-        if SupportedModel(self.cfg.actor.model.model_type) in [
+        if model_type in [
             SupportedModel.GR00T,
             SupportedModel.GR00T_N1D6,
             SupportedModel.GR00T_N1D7,
