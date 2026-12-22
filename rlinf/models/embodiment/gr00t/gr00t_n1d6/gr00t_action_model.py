@@ -486,13 +486,17 @@ class FlowMatchingActionHeadForRLActionPrediction(nn.Module):
 
     def forward(
         self,
-        backbone_output: BatchFeature,
-        action_input: BatchFeature,
+        backbone_output: BatchFeature | dict | torch.Tensor,
+        action_input: BatchFeature | dict,
         chains,
         denoise_inds,
         compute_values=True,
         rollout_transition: Optional[torch.Tensor] = None,
     ):
+        if isinstance(backbone_output, dict):
+            backbone_output = BatchFeature(data=backbone_output)
+        if isinstance(action_input, dict):
+            action_input = BatchFeature(data=action_input)
         if chains.dtype == torch.int32:
             # PPO actor passes the FP32 bit pattern through FSDP as an integer tensor.
             chains = chains.contiguous().view(torch.float32)
@@ -811,9 +815,12 @@ class GR00T_N1_6_ForRLActionPrediction(Gr00tN1d6, BasePolicy):
 
         chains = forward_inputs["chains"]
         denoise_inds = forward_inputs["denoise_inds"]
+        # FSDP casts tensors in plain dicts, but not in BatchFeature (UserDict).
         outputs = self.action_head(
-            backbone_output=backbone_outputs,
-            action_input=action_inputs,
+            backbone_output=dict(backbone_outputs)
+            if isinstance(backbone_outputs, BatchFeature)
+            else backbone_outputs,
+            action_input=dict(action_inputs),
             chains=chains,
             denoise_inds=denoise_inds,
             compute_values=compute_values,
