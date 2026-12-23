@@ -291,7 +291,7 @@ class FSDPStrategyBase(ABC):
             load_path (str): The path to load the checkpoint from.
             checkpoint_format (str): "dcp" or "local_shard".
         """
-        opts = StateDictOptions(full_state_dict=False, cpu_offload=True)
+        opts = StateDictOptions(full_state_dict=False, cpu_offload=False)
         training_state = Checkpoint(
             model=model,
             optimizers=optimizers,
